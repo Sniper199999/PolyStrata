@@ -86,6 +86,31 @@ EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief 
                         "clarity in the final answer."}
 
 
+# Qwen4's chat_template.jinja emits a single bare sentence per level with no extra instructions.
+QWEN4_EFFORT_TEXT = {
+    "low": "Reasoning effort is set to low.",
+    "high": "Reasoning effort is set to high.",
+    "xhigh": "Reasoning effort is set to xhigh.",
+    "off": "Reasoning effort is set to off.",
+}
+
+
+_QWEN4_EFFORT_HEADER_PREFIX = "<|im_start|>system\nReasoning effort is set to high."
+
+
+def strip_qwen4_effort_header(prompt: str) -> str:
+    """Strip Qwen4's top default effort line when effort_position='end' so every effort level shares the same
+    header-free prefix and only the single trailing system turn specifies the reasoning effort."""
+    if not prompt.startswith(_QWEN4_EFFORT_HEADER_PREFIX):
+        return prompt
+    rest = prompt[len(_QWEN4_EFFORT_HEADER_PREFIX):]
+    if rest.startswith("<|im_end|>\n"):
+        return rest[len("<|im_end|>\n"):]
+    if rest.startswith("\n\n"):
+        return "<|im_start|>system\n" + rest[2:]
+    return prompt
+
+
 VISION_START = "<|vision_start|>"
 
 

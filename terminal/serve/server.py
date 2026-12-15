@@ -114,6 +114,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     PP_FLOOR_TOK_S,
     PP_SLACK,
     PREFIX_AT_KEY,
+    QWEN4_EFFORT_TEXT,
     RATE_MIN_SPAN_S,
     RATE_WINDOW_S,
     REASONING_CLOSE,
@@ -132,6 +133,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     reasoning_hesitation_score,
     reasoning_repeat_coverage,
     rttime_limit_note,
+    strip_qwen4_effort_header,
     write_temporary,
 )
 from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file split)
@@ -9022,8 +9024,10 @@ class Service:
             and getattr(self.template, "_has_last_query", False)
             and (not getattr(self.template, "_has_add_vision_id", False) or not kwargs.get("add_vision_id"))
         )
+        qwen4_effort_end = bool(self.qwen4 and self.effort_end and self.call_format == "function")
         default_efforts = (None, "", "high", "medium") if self.qwen4 else (None, "", "xhigh", "high")
-        if not self.effort_end or self.call_format != "function" or (not off and effort in default_efforts):
+        if not qwen4_effort_end and (not self.effort_end or self.call_format != "function"
+                                    or (not off and effort in default_efforts)):
             if qwen_inc_ok:
                 return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)))
             prompt = self.template.render(messages, tools=tools, **kwargs)
@@ -9033,18 +9037,25 @@ class Service:
             # the empty thinking block the template itself writes into the history
             return prompt + "</think>" if off and prompt.endswith("<think>") else prompt
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+        if qwen4_effort_end:
+            q4_level = "off" if off else str(kwargs.get("reasoning_effort") or "high").strip().lower()
+            tail = EFFORT_TURN.format(QWEN4_EFFORT_TEXT.get(q4_level, QWEN4_EFFORT_TEXT["high"]))
+        else:
+            tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         if getattr(self.template, "_effort_only_at_agp", False):
             history = self._render_qwen_cached(messages, tools, base, False) if qwen_inc_ok else \
                 self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
+            if qwen4_effort_end:
+                history = strip_qwen4_effort_header(history)
             _, gen_suffix = self._qwen_const_parts({k: v for k, v in kwargs.items() if k != "add_generation_prompt"})
-            tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
             return history + tail + gen_suffix
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
         full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
         mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
         if not full.startswith(mine):                  # a template this cannot take apart: rendered as asked
             return full
-        tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
+        if qwen4_effort_end:
+            history = strip_qwen4_effort_header(history)
         return history + tail + full[len(mine):]
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
@@ -9387,8 +9398,11 @@ class Service:
                                                             keep_tool_wrap=not self.qwen4)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
+        qwen4_effort_end = bool(self.qwen4 and self.effort_end and self.call_format == "function")
         default_efforts = (None, "", "high", "medium") if self.qwen4 else (None, "", "xhigh", "high")
-        effort_at_end = self.effort_end and self.call_format == "function" and (off or effort not in default_efforts)
+        effort_at_end = qwen4_effort_end or (
+            self.effort_end and self.call_format == "function" and (off or effort not in default_efforts)
+        )
         kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
               if effort_at_end else dict(kwargs))
         if self.call_format == "inkling":
@@ -9408,6 +9422,8 @@ class Service:
             marked_tools = [{"type": "function", "function": t} for t in marked_tools]
         kw["add_generation_prompt"] = False
         text = self.template.render(marked, tools=marked_tools, **kw)
+        if qwen4_effort_end:
+            text = strip_qwen4_effort_header(text)
         cut = text.find(self.PREFIX_END)
         if cut >= 0:
             text = text[:cut]

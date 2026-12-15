@@ -167,6 +167,58 @@ class Qwen4TemplateAndTokenizer(unittest.TestCase):
         self.assertIn('<|im_start|>tool\n{"temp": 18}\n<|im_end|>\n', p_tool)
         self.assertNotIn("<|im_start|>user\n<tool_response>", p_tool)
 
+    def test_effort_end_uses_bare_qwen4_text_without_top_header(self):
+        """With effort_position='end' on Qwen4, strip the top default effort line for every level so the prefix
+        stays identical across levels, emit exactly one trailing system turn, and never leak Qwen3.8 EFFORT_TEXT."""
+        svc = Service(MockEngine(self.tok, "ok", max_context=8192), self.tok, self.tpl, model_name="qwen4-35b-a3b")
+        svc.effort_end = True
+        msgs = [{"role": "user", "content": "Hi"}]
+        expected_tail = "<|im_start|>system\nReasoning effort is set to {level}.<|im_end|>\n"
+
+        # Without tools: no leading effort system turn, identical prefix across all levels
+        prefixes = set()
+        for kw, level, suffix in (
+            ({}, "high", "<|im_start|>assistant\n<think>"),
+            ({"reasoning_effort": "low"}, "low", "<|im_start|>assistant\n<think>"),
+            ({"reasoning_effort": "medium"}, "high", "<|im_start|>assistant\n<think>"),
+            ({"reasoning_effort": "high"}, "high", "<|im_start|>assistant\n<think>"),
+            ({"reasoning_effort": "xhigh"}, "xhigh", "<|im_start|>assistant\n<think>"),
+            ({"reasoning_effort": "off"}, "off", "<|im_start|>assistant\n<think></think>"),
+        ):
+            p = svc.render_prompt(msgs, None, kw)
+            self.assertFalse(p.startswith("<|im_start|>system\n"), (kw, p))
+            self.assertEqual(p.count("Reasoning effort is set to "), 1, (kw, p))
+            self.assertNotIn("validate key assumptions", p)
+            self.assertNotIn("Keep your thinking brief", p)
+            tail = expected_tail.format(level=level)
+            self.assertTrue(p.endswith(tail + suffix), (kw, p))
+            prefixes.add(p[: -(len(tail) + len(suffix))])
+        self.assertEqual(len(prefixes), 1)
+
+        # With tools: leading system block keeps tools without the default effort line
+        tool_prefixes = set()
+        for kw, level in (({}, "high"), ({"reasoning_effort": "low"}, "low"), ({"reasoning_effort": "xhigh"}, "xhigh"),
+                          ({"reasoning_effort": "off"}, "off")):
+            p = svc.render_prompt(msgs, WEATHER_SCHEMA, kw)
+            self.assertTrue(p.startswith("<|im_start|>system\n"), (kw, p))
+            self.assertNotIn("Reasoning effort is set to high.\n\n", p)
+            self.assertEqual(p.count("Reasoning effort is set to "), 1, (kw, p))
+            self.assertNotIn("validate key assumptions", p)
+            self.assertNotIn("Keep your thinking brief", p)
+            tail = expected_tail.format(level=level)
+            self.assertIn(tail + "<|im_start|>assistant\n", p)
+            tool_prefixes.add(p.split(tail, 1)[0])
+        self.assertEqual(len(tool_prefixes), 1)
+        byte_tok = ByteTokenizer()
+        byte_svc = Service(MockEngine(byte_tok, "ok", max_context=8192), byte_tok, self.tpl, model_name="qwen4-35b-a3b")
+        byte_svc.effort_end = True
+        self.assertEqual(
+            byte_svc._head_prefix_ids(msgs, WEATHER_SCHEMA, {"reasoning_effort": "low"}),
+            byte_svc._head_prefix_ids(msgs, WEATHER_SCHEMA, {"reasoning_effort": "xhigh"}),
+        )
+        head_text = byte_tok.decode(byte_svc._head_prefix_ids(msgs, WEATHER_SCHEMA, {"reasoning_effort": "xhigh"}))
+        self.assertNotIn("Reasoning effort is set to ", head_text)
+
     def test_readme_anti_injection_token_ids_match_exact_official_vector(self):
         """Official Qwen/Qwen4-35B-A3B README-tokenizer.md example: literal `<think>` in user text stays plain tokens
         (361, 26003, 29), while the assistant opener emits control token 248068."""
